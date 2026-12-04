@@ -84,16 +84,35 @@ if [[ -n "${T3CODE_THREAD_ID:-}" ]]; then
   exit 0
 fi
 
+staging="$(mktemp -d)"
+trap 'rm -rf "$staging"' EXIT
+echo "==> Unpacking"
+ditto -x -k "$zip_path" "$staging"
+
+# macOS ties permissions to the code signature; a stable certificate keeps them across deploys.
+identity="${T3CODE_LOCAL_SIGNING_IDENTITY:-T3 Code Local Signing}"
+if security find-identity -v -p codesigning | grep -qF "\"$identity\""; then
+  echo "==> Signing with \"$identity\""
+  # codesign --deep covers Frameworks and helper apps, not loose binaries under Resources.
+  find "$staging/$app_name/Contents/Resources" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.node' \) -print0 |
+    while IFS= read -r -d '' file; do
+      if [[ "$(file -b "$file")" == *Mach-O* ]]; then
+        codesign --force --sign "$identity" --preserve-metadata=entitlements "$file" 2>/dev/null ||
+          echo "warning: could not sign ${file#"$staging/"}" >&2
+      fi
+    done
+  codesign --force --deep --sign "$identity" --preserve-metadata=entitlements "$staging/$app_name"
+  codesign --verify --deep --strict "$staging/$app_name"
+else
+  echo "warning: no \"$identity\" certificate, so macOS will ask for permissions again." >&2
+  echo "         Run scripts/setup-local-signing.sh once to keep them across deploys." >&2
+fi
+
 if [[ $assume_yes -eq 0 ]]; then
   echo
   echo "Replacing the app quits T3 Code and interrupts any running tasks."
   read -r -p "Press Enter once nothing is running (Ctrl+C to cancel)... "
 fi
-
-staging="$(mktemp -d)"
-trap 'rm -rf "$staging"' EXIT
-echo "==> Unpacking"
-ditto -x -k "$zip_path" "$staging"
 
 is_running() {
   [[ "$(osascript -e "application \"$app_label\" is running")" == "true" ]]
