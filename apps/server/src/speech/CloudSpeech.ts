@@ -140,11 +140,19 @@ function geminiBody(audio: ArrayBuffer, language: string, options: SpeechTranscr
     options.speechHints,
     options.speechCustomWords.map(({ term }) => term),
   );
+  const cue = options.speechCorrectionWord?.trim();
   const instructions = [
-    "Transcribe this recording verbatim in the language and script it was spoken.",
+    "Transcribe this recording in the language and script it was spoken.",
     language === "zh" ? "The speaker uses Chinese; write Simplified Chinese." : "",
     language !== "auto" && language !== "zh" ? `The speaker uses the language "${language}".` : "",
     words.length ? `Spell these terms exactly when you hear them: ${words.join(", ")}.` : "",
+    // The shared filler filter only knows Latin and Cyrillic fillers, so Gemini drops the rest itself.
+    options.speechRemoveFillerWords
+      ? "Do not include filler words or hesitation sounds such as 嗯, 呃, 啊, 额, um or uh, nor 那个 or 就是 when used only as a pause. Keep every other word exactly as spoken."
+      : "Write it verbatim, including filler words and hesitation sounds.",
+    options.speechRemoveFillerWords && cue
+      ? `Always keep the phrase "${cue}" when it is spoken.`
+      : "",
     "Reply with only the transcript, or nothing if there is no speech.",
   ].filter(Boolean);
   return HttpClientRequest.bodyJsonUnsafe({

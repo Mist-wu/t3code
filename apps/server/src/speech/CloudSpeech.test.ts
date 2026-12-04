@@ -108,7 +108,7 @@ it.effect.each(["openai", "xai"] as const)("sends only to %s using its own saved
   }),
 );
 
-it.effect("asks Gemini for a verbatim transcript with the key in its own header", () =>
+it.effect("asks Gemini for a transcript with the key in its own header", () =>
   Effect.gen(function* () {
     const upstream = vi.fn<typeof fetch>(async () =>
       Response.json({
@@ -130,13 +130,14 @@ it.effect("asks Gemini for a verbatim transcript with the key in its own header"
         ),
       ),
     );
-    const transcribe = () =>
+    const transcribe = (speechRemoveFillerWords = true) =>
       service
         .transcribe("gemini", new Uint8Array(new Float32Array([0, 0.5]).buffer), {
           ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
           speechLanguage: "zh",
           speechCustomWords: [{ term: "T3 Code", aliases: [] }],
           speechHints: [],
+          speechRemoveFillerWords,
         })
         .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream));
 
@@ -162,6 +163,14 @@ it.effect("asks Gemini for a verbatim transcript with the key in its own header"
     expect(wav.getUint32(24, true)).toBe(16_000);
     expect(prompt.text).toContain("Simplified Chinese");
     expect(prompt.text).toContain("T3 Code");
+    // The shared filler filter misses Chinese fillers, so the prompt has to drop them.
+    expect(prompt.text).toContain("嗯");
+    expect(prompt.text).not.toContain("verbatim");
+
+    yield* transcribe(false);
+    const keptFillers = JSON.parse(String(upstream.mock.calls[1]![1]?.body)).contents[0].parts[1];
+    expect(keptFillers.text).toContain("verbatim, including filler words");
+    expect(keptFillers.text).not.toContain("嗯");
 
     upstream.mockResolvedValueOnce(Response.json({ candidates: [] }));
     expect(yield* transcribe()).toBe("");
