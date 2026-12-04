@@ -20,7 +20,13 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import {
+  FetchHttpClient,
+  Headers,
+  HttpClient,
+  HttpClientRequest,
+  HttpClientResponse,
+} from "effect/http";
 import * as ServerSettings from "../serverSettings.ts";
 import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
 import { applySpeechAliases, speechRecognitionWords } from "./customWords.ts";
@@ -31,6 +37,10 @@ const endpoints = {
   openai: { url: "https://api.openai.com/v1/audio/transcriptions", model: "gpt-transcribe" },
   xai: { url: "https://api.x.ai/v1/stt", model: "grok-voice-transcribe-2.0" },
   openrouter: { url: "https://openrouter.ai/api/v1/audio/transcriptions" },
+  // The alias follows Google's current Flash-Lite, so retired versions don't break dictation.
+  gemini: {
+    url: "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent",
+  },
 };
 const OPENROUTER_CATALOG_URL =
   "https://openrouter.ai/api/v1/models?output_modalities=transcription&zdr=true";
@@ -39,6 +49,26 @@ const isModelId = Schema.is(CloudSpeechModelId);
 const sameCredential = Schema.toEquivalence(SettingsSecretValue);
 const OpenRouterCatalog = Schema.Struct({
   data: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.optionalKey(Schema.String) })),
+});
+const GeminiResponse = Schema.Struct({
+  candidates: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        content: Schema.optionalKey(
+          Schema.Struct({
+            parts: Schema.optionalKey(
+              Schema.Array(
+                Schema.Struct({
+                  text: Schema.optionalKey(Schema.String),
+                  thought: Schema.optionalKey(Schema.Boolean),
+                }),
+              ),
+            ),
+          }),
+        ),
+      }),
+    ),
+  ),
 });
 
 function wave(samples: Float32Array) {
@@ -104,6 +134,34 @@ function openRouterBody(model: string, audio: ArrayBuffer, language: string) {
   });
 }
 
+/** Gemini has no transcription endpoint, so a generation request carries the audio and instructions. */
+function geminiBody(audio: ArrayBuffer, language: string, options: SpeechTranscriptionOptions) {
+  const words = speechRecognitionWords(
+    options.speechHints,
+    options.speechCustomWords.map(({ term }) => term),
+  );
+  const instructions = [
+    "Transcribe this recording verbatim in the language and script it was spoken.",
+    language === "zh" ? "The speaker uses Chinese; write Simplified Chinese." : "",
+    language !== "auto" && language !== "zh" ? `The speaker uses the language "${language}".` : "",
+    words.length ? `Spell these terms exactly when you hear them: ${words.join(", ")}.` : "",
+    "Reply with only the transcript, or nothing if there is no speech.",
+  ].filter(Boolean);
+  return HttpClientRequest.bodyJsonUnsafe({
+    contents: [
+      {
+        role: "user",
+        parts: [
+          { inlineData: { mimeType: "audio/wav", data: Buffer.from(audio).toString("base64") } },
+          { text: instructions.join(" ") },
+        ],
+      },
+    ],
+  });
+}
+
+const geminiText = HttpClientResponse.schemaBodyJson(GeminiResponse);
+
 export class CloudSpeech extends Context.Service<
   CloudSpeech,
   {
@@ -133,19 +191,26 @@ export const layer = Layer.effect(
       Effect.map((value) => value.cloudSpeechCredentials),
     );
     const configured = credentials.pipe(
-      Effect.map(({ openai, xai, openrouter }) => ({
+      Effect.map(({ openai, xai, openrouter, gemini }) => ({
         openai: Boolean(openai),
         xai: Boolean(xai),
         openrouter: Boolean(openrouter),
+        gemini: Boolean(gemini),
       })),
     );
     const execute = (request: HttpClientRequest.HttpClientRequest) =>
-      http
-        .execute(request)
-        .pipe(
-          Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
-          Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-        );
+      http.execute(request).pipe(
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+        Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+        // Gemini sends its key in a header Effect doesn't redact from traces by default.
+        Effect.provideService(Headers.CurrentRedactedNames, [
+          "authorization",
+          "cookie",
+          "set-cookie",
+          "x-api-key",
+          "x-goog-api-key",
+        ]),
+      );
     const fetchCatalog = Effect.fn("CloudSpeech.catalog")(function* () {
       const unavailable = () =>
         new CloudSpeechError({ provider: "openrouter", reason: "unavailable" });
@@ -212,10 +277,14 @@ export const layer = Layer.effect(
         if (!isApiKey(key)) return yield* unreadable();
         const audio = wave(samples);
         const request = HttpClientRequest.post(endpoints[provider].url).pipe(
-          HttpClientRequest.bearerToken(Redacted.make(key)),
+          provider === "gemini"
+            ? HttpClientRequest.setHeader("x-goog-api-key", key)
+            : HttpClientRequest.bearerToken(Redacted.make(key)),
           provider === "openrouter"
             ? openRouterBody(model!, audio, language)
-            : audioBody(provider, audio, language, options),
+            : provider === "gemini"
+              ? geminiBody(audio, language, options)
+              : audioBody(provider, audio, language, options),
         );
         const unavailable = () => new CloudSpeechError({ provider, reason: "unavailable" });
         // A catalog fetch or vault lookup may have outlived the credential it started with.
@@ -232,15 +301,27 @@ export const layer = Layer.effect(
             reason:
               response.status === 429
                 ? "rate-limit"
-                : [401, 402, 403].includes(response.status)
+                : // Gemini answers a bad or restricted key with 400 rather than 401.
+                  [401, 402, 403].includes(response.status) ||
+                    (provider === "gemini" && response.status === 400)
                   ? "rejected-key"
-                  : response.status === 404 && provider === "openrouter"
+                  : response.status === 404 && provider !== "openai" && provider !== "xai"
                     ? "model-unavailable"
                     : "unavailable",
           });
-        const { text } = yield* HttpClientResponse.schemaBodyJson(
-          EnvironmentSpeechTranscriptionResult,
-        )(response).pipe(Effect.mapError(unavailable));
+        const text =
+          provider === "gemini"
+            ? yield* geminiText(response).pipe(
+                Effect.map(({ candidates }) =>
+                  (candidates?.[0]?.content?.parts ?? [])
+                    .flatMap((part) => (part.thought || !part.text ? [] : [part.text]))
+                    .join(""),
+                ),
+                Effect.mapError(unavailable),
+              )
+            : (yield* HttpClientResponse.schemaBodyJson(EnvironmentSpeechTranscriptionResult)(
+                response,
+              ).pipe(Effect.mapError(unavailable))).text;
         const corrected = applySpeechAliases(text, options.speechCustomWords);
         return (
           options.speechRemoveFillerWords

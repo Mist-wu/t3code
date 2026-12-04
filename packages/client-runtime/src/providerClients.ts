@@ -40,6 +40,28 @@ export const xaiIcon: ProviderIcon = {
   ],
 };
 
+// Gemini's four-point spark with its blue-to-violet gradient.
+export const geminiIcon: ProviderIcon = {
+  viewBox: "0 0 24 24",
+  fill: { light: "#3186FF", dark: "#4FA0FF" },
+  paths: [
+    {
+      d: "M12 24A14.3 14.3 0 0 0 0 12 14.3 14.3 0 0 0 12 0a14.3 14.3 0 0 0 12 12 14.3 14.3 0 0 0-12 12Z",
+      gradient: {
+        x1: 0,
+        y1: 24,
+        x2: 24,
+        y2: 0,
+        stops: [
+          { offset: 0, color: "#1C7DFF" },
+          { offset: 0.52, color: "#1C69FF" },
+          { offset: 1, color: "#9168C0" },
+        ],
+      },
+    },
+  ],
+};
+
 export const providerClients = makeProviderClientRegistry([
   {
     driverKind: ProviderDriverKind.make("codex"),

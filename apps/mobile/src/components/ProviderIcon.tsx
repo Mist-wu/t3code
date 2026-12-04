@@ -13,6 +13,7 @@ import { AppText as Text } from "./ui/AppText";
 import { cn } from "../lib/cn";
 import {
   getProviderClient,
+  geminiIcon,
   openRouterIcon,
   xaiIcon,
 } from "@t3tools/client-runtime/provider-clients";
@@ -108,7 +109,9 @@ export function ProviderIcon(props: ProviderIconProps) {
       ? openRouterIcon
       : props.provider === "xai"
         ? xaiIcon
-        : getProviderClient(props.provider)?.icon;
+        : props.provider === "gemini"
+          ? geminiIcon
+          : getProviderClient(props.provider)?.icon;
   if (packageIcon) {
     const themeFill = (fill: { readonly light: string; readonly dark: string }) =>
       isDarkMode ? fill.dark : fill.light;

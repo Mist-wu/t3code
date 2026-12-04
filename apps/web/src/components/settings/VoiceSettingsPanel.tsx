@@ -14,7 +14,7 @@ import {
   updateEnvironmentSpeechModelUnloadTimeout,
 } from "@t3tools/client-runtime/voice-input";
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
-import { openRouterIcon, xaiIcon } from "@t3tools/client-runtime/provider-clients";
+import { geminiIcon, openRouterIcon, xaiIcon } from "@t3tools/client-runtime/provider-clients";
 import {
   AuthFilesystemReadScope,
   AuthSettingsWriteScope,
@@ -165,7 +165,9 @@ function CloudSpeechLogo({ provider }: { provider: CloudSpeechProvider }) {
     );
   return (
     <ProviderPackageIcon
-      icon={provider === "openrouter" ? openRouterIcon : xaiIcon}
+      icon={
+        provider === "openrouter" ? openRouterIcon : provider === "gemini" ? geminiIcon : xaiIcon
+      }
       aria-hidden
       className="size-4 shrink-0"
     />

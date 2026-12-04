@@ -52,7 +52,12 @@ it.effect.each(["openai", "xai"] as const)("sends only to %s using its own saved
     yield* service.setKey(provider === "openai" ? "xai" : "openai", Redacted.make("other"));
     expect((yield* Effect.flip(transcribe()))._tag).toBe("CloudSpeechError");
     yield* service.setKey(provider, Redacted.make("chosen"));
-    expect(yield* service.configured).toEqual({ openai: true, xai: true, openrouter: false });
+    expect(yield* service.configured).toEqual({
+      openai: true,
+      xai: true,
+      openrouter: false,
+      gemini: false,
+    });
     yield* Effect.flip(transcribe(new Uint8Array(3)));
     expect(upstream).not.toHaveBeenCalled();
     expect(yield* transcribe()).toBe("hello");
@@ -100,6 +105,76 @@ it.effect.each(["openai", "xai"] as const)("sends only to %s using its own saved
       reason: "unreadable-key",
     });
     expect(upstream).toHaveBeenCalledTimes(3);
+  }),
+);
+
+it.effect("asks Gemini for a verbatim transcript with the key in its own header", () =>
+  Effect.gen(function* () {
+    const upstream = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: "planning", thought: true }, { text: "你好，" }, { text: "T3 Code" }],
+            },
+          },
+        ],
+      }),
+    );
+    const service = yield* CloudSpeech.CloudSpeech.pipe(
+      Effect.provide(
+        CloudSpeech.layer.pipe(
+          Layer.provide(FetchHttpClient.layer),
+          Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+          Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+        ),
+      ),
+    );
+    const transcribe = () =>
+      service
+        .transcribe("gemini", new Uint8Array(new Float32Array([0, 0.5]).buffer), {
+          ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+          speechLanguage: "zh",
+          speechCustomWords: [{ term: "T3 Code", aliases: [] }],
+          speechHints: [],
+        })
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream));
+
+    expect(yield* Effect.flip(transcribe())).toMatchObject({
+      provider: "gemini",
+      reason: "missing-key",
+    });
+    yield* service.setKey("gemini", Redacted.make("gemini-key"));
+    expect((yield* service.configured).gemini).toBe(true);
+    expect(yield* transcribe()).toBe("你好，T3 Code");
+    const [url, init] = upstream.mock.calls[0]!;
+    expect(String(url)).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent",
+    );
+    const headers = new Headers(init?.headers);
+    expect(headers.get("x-goog-api-key")).toBe("gemini-key");
+    expect(headers.get("authorization")).toBeNull();
+    const body = JSON.parse(String(init?.body));
+    const [audio, prompt] = body.contents[0].parts;
+    expect(audio.inlineData.mimeType).toBe("audio/wav");
+    const bytes = Buffer.from(audio.inlineData.data, "base64");
+    const wav = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    expect(wav.getUint32(24, true)).toBe(16_000);
+    expect(prompt.text).toContain("Simplified Chinese");
+    expect(prompt.text).toContain("T3 Code");
+
+    upstream.mockResolvedValueOnce(Response.json({ candidates: [] }));
+    expect(yield* transcribe()).toBe("");
+    upstream.mockResolvedValueOnce(new Response("API_KEY_INVALID", { status: 400 }));
+    expect(yield* Effect.flip(transcribe())).toMatchObject({
+      provider: "gemini",
+      reason: "rejected-key",
+    });
+    upstream.mockResolvedValueOnce(new Response("retired", { status: 404 }));
+    expect(yield* Effect.flip(transcribe())).toMatchObject({
+      provider: "gemini",
+      reason: "model-unavailable",
+    });
   }),
 );
 
