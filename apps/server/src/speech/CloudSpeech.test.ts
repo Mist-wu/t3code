@@ -130,9 +130,9 @@ it.effect("asks Gemini for a transcript with the key in its own header", () =>
         ),
       ),
     );
-    const transcribe = (speechRemoveFillerWords = true) =>
+    const transcribe = (speechRemoveFillerWords = true, pcm = new Float32Array([0, 0.5])) =>
       service
-        .transcribe("gemini", new Uint8Array(new Float32Array([0, 0.5]).buffer), {
+        .transcribe("gemini", new Uint8Array(pcm.buffer), {
           ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
           speechLanguage: "zh",
           speechCustomWords: [{ term: "T3 Code", aliases: [] }],
@@ -156,7 +156,10 @@ it.effect("asks Gemini for a transcript with the key in its own header", () =>
     expect(headers.get("x-goog-api-key")).toBe("gemini-key");
     expect(headers.get("authorization")).toBeNull();
     const body = JSON.parse(String(init?.body));
-    const [audio, prompt] = body.contents[0].parts;
+    const [audio, ...rest] = body.contents[0].parts;
+    expect(rest).toEqual([]);
+    const prompt = body.systemInstruction.parts[0];
+    expect(body.generationConfig.responseMimeType).toBe("application/json");
     expect(audio.inlineData.mimeType).toBe("audio/wav");
     const bytes = Buffer.from(audio.inlineData.data, "base64");
     const wav = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -168,9 +171,21 @@ it.effect("asks Gemini for a transcript with the key in its own header", () =>
     expect(prompt.text).not.toContain("verbatim");
 
     yield* transcribe(false);
-    const keptFillers = JSON.parse(String(upstream.mock.calls[1]![1]?.body)).contents[0].parts[1];
+    const keptFillers = JSON.parse(String(upstream.mock.calls[1]![1]?.body)).systemInstruction
+      .parts[0];
     expect(keptFillers.text).toContain("verbatim, including filler words");
     expect(keptFillers.text).not.toContain("嗯");
+
+    const reply = (text: string) =>
+      Response.json({ candidates: [{ content: { parts: [{ text }] } }] });
+    upstream.mockResolvedValueOnce(reply('{"speech":true,"transcript":"部署到 Cloudflare"}'));
+    expect(yield* transcribe()).toBe("部署到 Cloudflare");
+    // Without speech, a transcript invented from the vocabulary is dropped.
+    upstream.mockResolvedValueOnce(reply('{"speech":false,"transcript":"T3 Code"}'));
+    expect(yield* transcribe()).toBe("");
+    const calls = upstream.mock.calls.length;
+    expect(yield* transcribe(true, new Float32Array(16_000))).toBe("");
+    expect(upstream.mock.calls.length).toBe(calls);
 
     upstream.mockResolvedValueOnce(Response.json({ candidates: [] }));
     expect(yield* transcribe()).toBe("");

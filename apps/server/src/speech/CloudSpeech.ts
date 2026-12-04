@@ -18,6 +18,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import {
@@ -142,30 +143,69 @@ function geminiBody(audio: ArrayBuffer, language: string, options: SpeechTranscr
   );
   const cue = options.speechCorrectionWord?.trim();
   const instructions = [
-    "Transcribe this recording in the language and script it was spoken.",
-    language === "zh" ? "The speaker uses Chinese; write Simplified Chinese." : "",
+    "You transcribe dictation recordings.",
+    "Write the speech in the language and script it was spoken, with normal punctuation.",
+    language === "zh"
+      ? "The speaker uses Chinese; write Simplified Chinese with Chinese punctuation and no spaces between Chinese characters."
+      : "",
     language !== "auto" && language !== "zh" ? `The speaker uses the language "${language}".` : "",
-    words.length ? `Spell these terms exactly when you hear them: ${words.join(", ")}.` : "",
+    words.length
+      ? `Spell these terms exactly as written when you hear them: ${words.join(", ")}.`
+      : "",
     // The shared filler filter only knows Latin and Cyrillic fillers, so Gemini drops the rest itself.
     options.speechRemoveFillerWords
-      ? "Do not include filler words or hesitation sounds such as 嗯, 呃, 啊, 额, um or uh, nor 那个 or 就是 when used only as a pause. Keep every other word exactly as spoken."
+      ? "Leave out filler words and hesitation sounds such as 嗯, 呃, 啊, 额, um or uh, and 那个 or 就是 when used only as a pause. Keep every other word exactly as spoken."
       : "Write it verbatim, including filler words and hesitation sounds.",
     options.speechRemoveFillerWords && cue
       ? `Always keep the phrase "${cue}" when it is spoken.`
       : "",
-    "Reply with only the transcript, or nothing if there is no speech.",
+    // Asked for plain text, Flash-Lite fills silence with the vocabulary; an explicit verdict stops that.
+    "Set speech to false when the recording has no clear human speech (silence, noise, breathing or clicks), and then leave transcript empty.",
   ].filter(Boolean);
   return HttpClientRequest.bodyJsonUnsafe({
+    systemInstruction: { parts: [{ text: instructions.join(" ") }] },
     contents: [
       {
         role: "user",
         parts: [
           { inlineData: { mimeType: "audio/wav", data: Buffer.from(audio).toString("base64") } },
-          { text: instructions.join(" ") },
         ],
       },
     ],
+    generationConfig: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: "OBJECT",
+        properties: { speech: { type: "BOOLEAN" }, transcript: { type: "STRING" } },
+        required: ["speech", "transcript"],
+        propertyOrdering: ["speech", "transcript"],
+      },
+    },
   });
+}
+
+const GeminiTranscript = Schema.fromJsonString(
+  Schema.Struct({ speech: Schema.Boolean, transcript: Schema.String }),
+);
+const decodeGeminiTranscript = Schema.decodeUnknownOption(GeminiTranscript);
+
+/** Reads Gemini's structured reply; a reply that isn't the requested JSON is taken as plain text. */
+function geminiTranscript(reply: string) {
+  const parsed = decodeGeminiTranscript(reply);
+  if (Option.isNone(parsed)) return reply;
+  return parsed.value.speech ? parsed.value.transcript : "";
+}
+
+/** Whether any 20 ms frame rises above -40 dBFS, which dictation always does and room tone rarely does. */
+function hasAudibleSound(samples: Float32Array) {
+  const frame = 320;
+  for (let start = 0; start < samples.length; start += frame) {
+    const end = Math.min(start + frame, samples.length);
+    let energy = 0;
+    for (let index = start; index < end; index++) energy += samples[index]! ** 2;
+    if (energy / (end - start) > 0.01 ** 2) return true;
+  }
+  return false;
 }
 
 const geminiText = HttpClientResponse.schemaBodyJson(GeminiResponse);
@@ -273,6 +313,9 @@ export const layer = Layer.effect(
               message: "Invalid PCM audio.",
             }),
         });
+        // Flash-Lite invents text for silent clips, so those never leave the machine.
+        if (provider === "gemini" && options.speechSilenceFiltering && !hasAudibleSound(samples))
+          return "";
         const language = effectiveSpeechLanguage(cloudSpeechLanguages, options.speechLanguage);
         if (provider === "openrouter" && !(yield* models).some((entry) => entry.id === model))
           return yield* new CloudSpeechError({ provider, reason: "model-unavailable" });
@@ -321,9 +364,11 @@ export const layer = Layer.effect(
           provider === "gemini"
             ? yield* geminiText(response).pipe(
                 Effect.map(({ candidates }) =>
-                  (candidates?.[0]?.content?.parts ?? [])
-                    .flatMap((part) => (part.thought || !part.text ? [] : [part.text]))
-                    .join(""),
+                  geminiTranscript(
+                    (candidates?.[0]?.content?.parts ?? [])
+                      .flatMap((part) => (part.thought || !part.text ? [] : [part.text]))
+                      .join(""),
+                  ),
                 ),
                 Effect.mapError(unavailable),
               )
