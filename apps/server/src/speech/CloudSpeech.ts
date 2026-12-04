@@ -30,7 +30,12 @@ import {
 } from "effect/http";
 import * as ServerSettings from "../serverSettings.ts";
 import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
-import { applySpeechAliases, speechRecognitionWords } from "./customWords.ts";
+import {
+  applySpeechAliases,
+  makeSpeechTextCorrector,
+  normalizeSpeechCustomWords,
+  speechRecognitionWords,
+} from "./customWords.ts";
 import { removeSpeechFillerWords } from "./fillerWords.ts";
 import { decodeSpeechPcm, SpeechInvalidAudioError } from "./SpeechService.ts";
 
@@ -146,7 +151,7 @@ function geminiBody(audio: ArrayBuffer, language: string, options: SpeechTranscr
     "You transcribe dictation recordings.",
     "Write the speech in the language and script it was spoken, with normal punctuation.",
     language === "zh"
-      ? "The speaker uses Chinese; write Simplified Chinese with Chinese punctuation and no spaces between Chinese characters."
+      ? "The speaker uses Chinese; write Simplified Chinese with Chinese punctuation and no spaces between Chinese characters, but keep the spaces between words in other scripts."
       : "",
     language !== "auto" && language !== "zh" ? `The speaker uses the language "${language}".` : "",
     words.length
@@ -375,7 +380,16 @@ export const layer = Layer.effect(
             : (yield* HttpClientResponse.schemaBodyJson(EnvironmentSpeechTranscriptionResult)(
                 response,
               ).pipe(Effect.mapError(unavailable))).text;
-        const corrected = applySpeechAliases(text, options.speechCustomWords);
+        const dictionary = normalizeSpeechCustomWords(options.speechCustomWords);
+        // Gemini treats the vocabulary as a hint and still writes what it hears ("cloud code"),
+        // so near misses get the same fuzzy correction as local models without vocabulary support.
+        const corrected =
+          provider === "gemini"
+            ? makeSpeechTextCorrector(
+                dictionary.map(({ term }) => term),
+                dictionary,
+              )(text)
+            : applySpeechAliases(text, options.speechCustomWords);
         return (
           options.speechRemoveFillerWords
             ? removeSpeechFillerWords(corrected, language, options.speechCorrectionWord)

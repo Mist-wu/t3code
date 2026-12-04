@@ -135,7 +135,10 @@ it.effect("asks Gemini for a transcript with the key in its own header", () =>
         .transcribe("gemini", new Uint8Array(pcm.buffer), {
           ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
           speechLanguage: "zh",
-          speechCustomWords: [{ term: "T3 Code", aliases: [] }],
+          speechCustomWords: [
+            { term: "T3 Code", aliases: [] },
+            { term: "claude code", aliases: [] },
+          ],
           speechHints: [],
           speechRemoveFillerWords,
         })
@@ -178,8 +181,9 @@ it.effect("asks Gemini for a transcript with the key in its own header", () =>
 
     const reply = (text: string) =>
       Response.json({ candidates: [{ content: { parts: [{ text }] } }] });
-    upstream.mockResolvedValueOnce(reply('{"speech":true,"transcript":"部署到 Cloudflare"}'));
-    expect(yield* transcribe()).toBe("部署到 Cloudflare");
+    // Gemini writes what it hears, so near misses of dictionary terms are corrected afterwards.
+    upstream.mockResolvedValueOnce(reply('{"speech":true,"transcript":"用cloud code部署"}'));
+    expect(yield* transcribe()).toBe("用claude code部署");
     // Without speech, a transcript invented from the vocabulary is dropped.
     upstream.mockResolvedValueOnce(reply('{"speech":false,"transcript":"T3 Code"}'));
     expect(yield* transcribe()).toBe("");
